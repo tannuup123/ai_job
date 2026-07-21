@@ -18,4 +18,5 @@ class Job(Base):
     company = Column(String, nullable=False)
     role = Column(String, nullable=False)
     description = Column(String, nullable=True)
+    source = Column(String, default="manual")  # "manual" or "linkedin_auto"
     created_at = Column(DateTime, default=func.now())
