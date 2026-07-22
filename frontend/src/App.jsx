@@ -449,16 +449,28 @@ export default function App() {
                             {job.company ? job.company.charAt(0).toUpperCase() : '?'}
                           </div>
 
-                          {/* Status Indicator — green pulsing dot + label */}
-                          <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/15">
-                            <div className="relative flex items-center justify-center">
-                              <div className="w-2 h-2 rounded-full bg-emerald-400" />
-                              <div className="absolute w-2 h-2 rounded-full bg-emerald-400 animate-glow-pulse" />
+                          {/* Status Indicator — dynamic based on job.source */}
+                          {job.source === 'linkedin_auto' ? (
+                            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-blue-500/10 border border-blue-500/15">
+                              <div className="relative flex items-center justify-center">
+                                <div className="w-2 h-2 rounded-full bg-blue-400" />
+                                <div className="absolute w-2 h-2 rounded-full bg-blue-400 animate-glow-pulse" />
+                              </div>
+                              <span className="text-[11px] font-semibold text-blue-400 uppercase tracking-wider">
+                                Scraped
+                              </span>
                             </div>
-                            <span className="text-[11px] font-semibold text-emerald-400 uppercase tracking-wider">
-                              Applied
-                            </span>
-                          </div>
+                          ) : (
+                            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/15">
+                              <div className="relative flex items-center justify-center">
+                                <div className="w-2 h-2 rounded-full bg-emerald-400" />
+                                <div className="absolute w-2 h-2 rounded-full bg-emerald-400 animate-glow-pulse" />
+                              </div>
+                              <span className="text-[11px] font-semibold text-emerald-400 uppercase tracking-wider">
+                                Saved
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         {/* Card Body */}
