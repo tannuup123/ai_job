@@ -4,47 +4,87 @@
  * ============================================================
  *
  * HOW IT WORKS:
- * 1. This script runs automatically on any LinkedIn page.
- * 2. It uses a MutationObserver to watch for new content loading
- *    as the user scrolls (LinkedIn loads content dynamically).
- * 3. It detects two types of job-related content:
- *    a) Job cards on the LinkedIn Jobs page (/jobs/)
- *    b) Feed posts on the LinkedIn homepage that mention hiring
- * 4. It extracts the raw text and sends it to the backend.
- * 5. The backend uses Gemini 2.5 Flash to parse and save the job.
+ * 1. Runs automatically on any LinkedIn page.
+ * 2. Uses a MutationObserver to watch for dynamically loaded content.
+ * 3. Detects job-related content using TWO strategies:
+ *    a) CSS selectors for known LinkedIn containers
+ *    b) FALLBACK: scans ALL text blocks for hiring keywords
+ * 4. Sends raw text to backend → Gemini 2.5 Flash → saved to DB.
  *
- * ANTI-SPAM PROTECTION:
- * - We keep a Set of text fingerprints to avoid sending the same
- *   content twice in one session.
- * - We debounce the observer so it doesn't fire on every tiny change.
+ * WHY FALLBACK MATTERS:
+ * LinkedIn changes their CSS class names frequently, so we can't
+ * rely only on specific selectors. The fallback scans every
+ * <div>, <span>, <p> block that's long enough and contains
+ * hiring keywords. This makes it resilient to LinkedIn's changes.
  * ============================================================
  */
 
 // ─── Configuration ─────────────────────────────────────────────
 const API_URL = "http://127.0.0.1:8000/jobs/extract";
-const SCAN_DEBOUNCE_MS = 2000; // Wait 2 seconds after scroll/mutation before scanning
-const MIN_TEXT_LENGTH = 50;    // Ignore text snippets shorter than this
+const SCAN_DEBOUNCE_MS = 5000;
+const MIN_TEXT_LENGTH = 80;
 
 // ─── State ─────────────────────────────────────────────────────
-const sentFingerprints = new Set();  // Tracks what we've already sent this session
-let scanTimeout = null;              // Debounce timer
-let totalSaved = 0;                  // Counter for the popup badge
+const sentFingerprints = new Set();
+let scanTimeout = null;
+let totalSaved = 0;
+let isProcessing = false;
+const requestQueue = [];
+let lastScanTime = 0;
+
+// ─── Hiring Keywords ───────────────────────────────────────────
+const HIRING_KEYWORDS = [
+  "hiring",
+  "we're looking for",
+  "we are looking for",
+  "join our team",
+  "open position",
+  "open role",
+  "job opportunity",
+  "job opening",
+  "apply now",
+  "looking for a",
+  "seeking a",
+  "we need a",
+  "drop your resume",
+  "interested candidates",
+  "walk-in",
+  "walkin",
+  "immediate joiner",
+  "fresher",
+  "freshers",
+  "is hiring",
+  "are hiring",
+  "actively hiring",
+  "urgently hiring",
+  "urgent requirement",
+  "vacancy",
+  "vacancies",
+  "openings",
+  "work from home",
+  "wfh",
+  "remote opportunity",
+];
 
 // ─── Utility: Create a simple fingerprint from text ────────────
-// We use a hash of the first 200 characters to identify duplicates.
 function fingerprint(text) {
-  const trimmed = text.trim().substring(0, 200).toLowerCase();
+  const trimmed = text.trim().substring(0, 200).toLowerCase().replace(/\s+/g, " ");
   let hash = 0;
   for (let i = 0; i < trimmed.length; i++) {
     const char = trimmed.charCodeAt(i);
     hash = ((hash << 5) - hash) + char;
-    hash |= 0; // Convert to 32-bit integer
+    hash |= 0;
   }
   return hash.toString();
 }
 
-// ─── Utility: Send raw text to the backend ─────────────────────
-async function sendToBackend(rawText) {
+// ─── Utility: Process the request queue one at a time ──────────
+async function processQueue() {
+  if (isProcessing || requestQueue.length === 0) return;
+
+  isProcessing = true;
+  const rawText = requestQueue.shift();
+
   try {
     const response = await fetch(API_URL, {
       method: "POST",
@@ -56,138 +96,224 @@ async function sendToBackend(rawText) {
       const data = await response.json();
       if (data.status === "saved") {
         totalSaved++;
-        // Persist the count so the popup can read it
         chrome.storage.local.set({ jobsSaved: totalSaved });
         console.log(
-          `✅ [AI Job Copilot] Saved: ${data.job.role} at ${data.job.company}`
+          `%c✅ [AI Job Copilot] Saved: ${data.job.role} at ${data.job.company}`,
+          "color: #22c55e; font-weight: bold;"
         );
       } else if (data.status === "skipped") {
         console.log(
-          `⏭️ [AI Job Copilot] Skipped duplicate: ${data.role} at ${data.company}`
+          `%c⏭️ [AI Job Copilot] Skipped duplicate: ${data.company} — ${data.role}`,
+          "color: #f59e0b;"
         );
       }
     } else {
-      console.warn(`⚠️ [AI Job Copilot] Backend returned ${response.status}`);
+      const errText = await response.text();
+      // If rate limited (either actual 429, or 500 containing 429 from Gemini)
+      if (response.status === 429 || (response.status === 500 && (errText.includes("429") || errText.includes("RESOURCE_EXHAUSTED")))) {
+        console.warn(
+          `%c⏳ [AI Job Copilot] Rate limited by Gemini — pausing for 60 seconds...`,
+          "color: #f59e0b; font-weight: bold;"
+        );
+        // Don't run the finally block's timeout
+        isProcessing = false;
+        if (requestQueue.length > 0) {
+          setTimeout(processQueue, 60000); // Wait 60 seconds
+        }
+        return;
+      }
+      console.warn(
+        `%c⚠️ [AI Job Copilot] Backend error ${response.status}: ${errText.substring(0, 150)}`,
+        "color: #f97316;"
+      );
+      // On regular errors, use normal delay
+      isProcessing = false;
+      if (requestQueue.length > 0) {
+        setTimeout(processQueue, 6000);
+      }
     }
   } catch (error) {
-    console.error("❌ [AI Job Copilot] Failed to reach backend:", error.message);
+    console.warn(
+      `%c❌ [AI Job Copilot] Backend unreachable — is uvicorn running on port 8000?`,
+      "color: #ef4444;"
+    );
+    // On network errors, use normal delay
+    isProcessing = false;
+    if (requestQueue.length > 0) {
+      setTimeout(processQueue, 6000);
+    }
   }
 }
 
-// ─── Scanner: Detect job postings on the Jobs page ─────────────
-// LinkedIn Jobs page uses specific CSS selectors for job cards.
-function scanJobCards() {
-  // These selectors target the job detail panel and job list items
-  const selectors = [
-    ".jobs-details__main-content",          // Full job detail panel
-    ".job-card-container",                  // Individual job cards in list
-    ".jobs-unified-top-card",               // Top card in job view
-    ".jobs-description-content__text",      // Job description body
-  ];
-
-  selectors.forEach((selector) => {
-    document.querySelectorAll(selector).forEach((el) => {
-      const text = el.innerText.trim();
-      if (text.length < MIN_TEXT_LENGTH) return;
-
-      const fp = fingerprint(text);
-      if (sentFingerprints.has(fp)) return;
-
-      sentFingerprints.add(fp);
-      console.log(`🔍 [AI Job Copilot] Found job card, sending to AI...`);
-      sendToBackend(text);
-    });
-  });
+// ─── Utility: Add text to the processing queue ─────────────────
+function enqueue(rawText, source) {
+  console.log(
+    `%c🔍 [AI Job Copilot] Found ${source}, queuing for AI extraction...`,
+    "color: #3b82f6; font-weight: bold;"
+  );
+  requestQueue.push(rawText);
+  processQueue();
 }
 
-// ─── Scanner: Detect hiring posts in the LinkedIn Feed ─────────
-// People often post "We're hiring!" or "Looking for a developer" in their feed.
-function scanFeedPosts() {
-  // Keywords that indicate a post is about a job opportunity
-  const HIRING_KEYWORDS = [
-    "hiring",
-    "we're looking for",
-    "we are looking for",
-    "join our team",
-    "open position",
-    "open role",
-    "job opportunity",
-    "job opening",
-    "apply now",
-    "looking for a",
-    "seeking a",
-    "we need a",
-    "dm me",
-    "drop your resume",
-    "interested candidates",
-    "walk-in",
-    "walkin",
-    "immediate joiner",
-    "fresher",
-    "freshers",
+// ─── Check if text contains hiring keywords ────────────────────
+function containsHiringKeyword(text) {
+  const lower = text.toLowerCase();
+  return HIRING_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
+// ─── Check and enqueue text if it's new ────────────────────────
+function tryEnqueue(text, source) {
+  if (text.length < MIN_TEXT_LENGTH) return false;
+
+  const fp = fingerprint(text);
+  if (sentFingerprints.has(fp)) return false;
+
+  sentFingerprints.add(fp);
+  enqueue(text, source);
+  return true;
+}
+
+// ─── Strategy 1: Known LinkedIn selectors ──────────────────────
+// These may break when LinkedIn updates their UI, but they are precise.
+function scanWithSelectors() {
+  let found = 0;
+
+  // --- LinkedIn Jobs Page selectors ---
+  const jobSelectors = [
+    ".jobs-details__main-content",
+    ".jobs-unified-top-card",
+    ".jobs-description-content__text",
+    ".jobs-description__content",
+    ".job-details-jobs-unified-top-card__primary-description-container",
+    ".jobs-search__job-details",
+    '[class*="jobs-details"]',
+    '[class*="job-card-container"]',
   ];
 
-  // LinkedIn feed posts are rendered inside these containers
-  const feedPostSelectors = [
+  // --- LinkedIn Feed selectors ---
+  const feedSelectors = [
     ".feed-shared-update-v2__description-wrapper",
     ".feed-shared-text",
     ".feed-shared-inline-show-more-text",
     ".update-components-text",
+    '[class*="feed-shared-text"]',
+    '[class*="update-components-text"]',
+    '[data-test-id="main-feed-activity-content"]',
   ];
 
-  feedPostSelectors.forEach((selector) => {
-    document.querySelectorAll(selector).forEach((el) => {
-      const text = el.innerText.trim();
-      if (text.length < MIN_TEXT_LENGTH) return;
+  // --- LinkedIn Search Results selectors ---
+  const searchSelectors = [
+    ".search-results-container",
+    '[class*="reusable-search"]',
+    '[class*="search-result"]',
+    ".entity-result__content-column",
+  ];
 
-      const lowerText = text.toLowerCase();
+  const allSelectors = [...jobSelectors, ...feedSelectors, ...searchSelectors];
 
-      // Check if the post contains any hiring-related keywords
-      const isHiringPost = HIRING_KEYWORDS.some((kw) => lowerText.includes(kw));
-      if (!isHiringPost) return;
-
-      const fp = fingerprint(text);
-      if (sentFingerprints.has(fp)) return;
-
-      sentFingerprints.add(fp);
-      console.log(`📢 [AI Job Copilot] Found hiring post in feed, sending to AI...`);
-      sendToBackend(text);
-    });
+  allSelectors.forEach((selector) => {
+    try {
+      document.querySelectorAll(selector).forEach((el) => {
+        const text = el.innerText.trim();
+        // For job page selectors, we don't need hiring keywords (they're already job listings)
+        if (jobSelectors.includes(selector)) {
+          if (tryEnqueue(text, "job listing")) found++;
+        } else {
+          // For feed/search, check for hiring keywords
+          if (containsHiringKeyword(text)) {
+            if (tryEnqueue(text, "hiring post")) found++;
+          }
+        }
+      });
+    } catch (e) {
+      // Invalid selector, skip silently
+    }
   });
+
+  return found;
+}
+
+// ─── Strategy 2: FALLBACK — Scan all text blocks ───────────────
+// If LinkedIn changes their class names, this still works by
+// scanning every visible text block on the page.
+function scanFallback() {
+  let found = 0;
+
+  // Get all text-containing elements on the page
+  const candidates = document.querySelectorAll(
+    "div, span, p, article, section, li"
+  );
+
+  candidates.forEach((el) => {
+    // Skip elements that are too small or too large (likely wrappers)
+    const text = el.innerText?.trim();
+    if (!text || text.length < MIN_TEXT_LENGTH || text.length > 5000) return;
+
+    // Skip if this element has many child elements (it's a wrapper, not a post)
+    if (el.children.length > 15) return;
+
+    // Only proceed if it contains hiring keywords
+    if (!containsHiringKeyword(text)) return;
+
+    if (tryEnqueue(text, "hiring post (fallback scan)")) found++;
+  });
+
+  return found;
 }
 
 // ─── Master Scanner ────────────────────────────────────────────
-// Decides what to scan based on the current URL.
 function runScan() {
-  const url = window.location.href;
+  const now = Date.now();
+  if (now - lastScanTime < SCAN_DEBOUNCE_MS) return;
+  lastScanTime = now;
 
-  if (url.includes("/jobs")) {
-    // We are on the LinkedIn Jobs page
-    scanJobCards();
+  console.log(
+    `%c🔄 [AI Job Copilot] Scanning page...`,
+    "color: #64748b;"
+  );
+
+  // Try known selectors first
+  let found = scanWithSelectors();
+
+  // If nothing found with selectors, use the fallback
+  if (found === 0) {
+    found = scanFallback();
   }
 
-  // Always scan feed posts (they can appear on any LinkedIn page)
-  scanFeedPosts();
+  if (found === 0) {
+    console.log(
+      `%c💤 [AI Job Copilot] No new hiring posts detected on this page.`,
+      "color: #64748b;"
+    );
+  }
 }
 
 // ─── MutationObserver Setup ────────────────────────────────────
-// LinkedIn is a Single Page App (SPA). It loads new content dynamically
-// as you scroll or navigate. We use MutationObserver to watch for these
-// DOM changes and re-scan the page.
 const observer = new MutationObserver(() => {
-  // Debounce: wait for mutations to settle before scanning
   if (scanTimeout) clearTimeout(scanTimeout);
   scanTimeout = setTimeout(runScan, SCAN_DEBOUNCE_MS);
 });
 
-// Start observing the entire document for new child elements
-observer.observe(document.body, {
-  childList: true,    // Watch for new elements being added
-  subtree: true,      // Watch the entire DOM tree, not just direct children
-});
+function startObserving() {
+  const target =
+    document.querySelector("main") ||
+    document.getElementById("main") ||
+    document.querySelector('[role="main"]') ||
+    document.body;
+
+  observer.observe(target, {
+    childList: true,
+    subtree: true,
+  });
+}
 
 // ─── Initial Scan ──────────────────────────────────────────────
-// Run one scan immediately when the page first loads
-setTimeout(runScan, 3000); // Wait 3 seconds for LinkedIn to finish rendering
+setTimeout(() => {
+  startObserving();
+  runScan();
+}, 4000);
 
-console.log("🚀 [AI Job Copilot] Auto-fetcher activated! Monitoring LinkedIn...");
+console.log(
+  `%c🚀 [AI Job Copilot] Auto-fetcher activated! Monitoring LinkedIn...`,
+  "color: #22c55e; font-weight: bold; font-size: 14px;"
+);

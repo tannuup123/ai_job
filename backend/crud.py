@@ -16,8 +16,8 @@ def create_resume(db: Session, title: str, content: dict):
 def get_jobs(db: Session):
     return db.query(Job).all()
 
-def create_job(db: Session, company: str, role: str, description: str, source: str = "manual"):
-    db_job = Job(company=company, role=role, description=description, source=source)
+def create_job(db: Session, company: str, role: str, description: str, apply_link: str = None, source: str = "manual"):
+    db_job = Job(company=company, role=role, description=description, apply_link=apply_link, source=source)
     db.add(db_job)
     db.commit()
     db.refresh(db_job)
